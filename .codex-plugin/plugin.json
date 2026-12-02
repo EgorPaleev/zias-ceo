@@ -1,0 +1,9 @@
+{
+  "name": "zias-seo",
+  "version": "0.3.2",
+  "description": "Ежемесячное SEO ZIAS, анализ позиций, контент и передача правок.",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "ZIAS SEO"
+  }
+}
