@@ -11,6 +11,7 @@ import sqlite3
 import tempfile
 from xml.etree import ElementTree
 from zipfile import ZipFile
+from urllib.parse import urlsplit
 
 from openpyxl import load_workbook
 
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS events (
 EVENT_KINDS = {
     "proposed", "reported_published", "approved", "assigned", "deployed",
     "observed", "accepted", "blocked", "reopened", "effect_reviewed",
+    "editorial_approved", "engineering_approved", "publication_verified",
 }
 
 
@@ -127,9 +129,22 @@ def import_event(db, item):
     event_date = item.get("event_date")
     if event_date:
         event_date = date.fromisoformat(event_date).isoformat()
-    if kind in {"deployed", "observed", "accepted", "effect_reviewed"} and not event_date:
+    if kind in {"deployed", "observed", "accepted", "effect_reviewed",
+                "editorial_approved", "engineering_approved", "publication_verified"} and not event_date:
         raise ValueError(f"Event {item['id']} needs a confirmed date")
     metrics = item.get("metrics", {})
+    if kind in {"editorial_approved", "engineering_approved", "publication_verified"}:
+        draft = metrics.get("draft_source")
+        linked = db.execute("""
+            SELECT 1 FROM events e JOIN sources s ON s.id=e.source_id
+            WHERE e.change_id=? AND s.id=? AND s.kind='content_text'
+        """, (item["change_id"], draft)).fetchone()
+        if not linked:
+            raise ValueError(f"{item['id']}: draft_source must reference a text linked to this work")
+        if kind == "publication_verified":
+            address = urlsplit(metrics.get("published_url", ""))
+            if address.scheme not in {"http", "https"} or not address.hostname:
+                raise ValueError(f"{item['id']}: publication requires an absolute published_url")
     if kind == "effect_reviewed" and not all(metrics.get(key) for key in ("baseline_source", "followup_source", "assessment")):
         raise ValueError("Effect review requires baseline and follow-up sources and an assessment")
     for key in ("baseline_source", "followup_source"):
@@ -144,6 +159,47 @@ def import_event(db, item):
         db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)", (*values, datetime.now(timezone.utc).isoformat()))
     elif tuple(existing)[:-1] != values:
         raise ValueError(f"Event conflicts with existing ID: {item['id']}")
+
+
+def export_content(db, destination):
+    rows = db.execute("""
+        SELECT c.id,c.title,e.kind,e.event_date,e.source_id,e.metrics,s.kind
+        FROM changes c LEFT JOIN events e ON e.change_id=c.id
+        LEFT JOIN sources s ON s.id=e.source_id
+        WHERE c.category='Контент' ORDER BY c.id,e.rowid
+    """)
+    articles = {}
+    for identifier, title, kind, event_date, source, metrics, source_kind in rows:
+        item = articles.setdefault(identifier, {
+            "title": title, "briefs": {}, "drafts": {}, "checks": {},
+            "reported": set(),
+        })
+        if source_kind == "content_brief":
+            item["briefs"][source] = None
+        if source_kind == "content_text" and source not in item["drafts"]:
+            item["drafts"][source] = None
+        if kind == "reported_published":
+            item["reported"].add(source if source_kind == "content_text" else "")
+        if kind in {"editorial_approved", "engineering_approved", "publication_verified"}:
+            values = json.loads(metrics)
+            item["checks"][values["draft_source"], kind] = (event_date, source, values)
+
+    with (destination / "content.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("ID", "Материал", "Источники ТЗ", "Версия текста",
+                         "Редакторская приёмка", "Инженерная приёмка",
+                         "Публикация", "Дата проверки", "Опубликованный URL", "Доказательство"))
+        for identifier, item in articles.items():
+            for draft in list(item["drafts"]) or [""]:
+                checks = item["checks"]
+                date_verified, evidence, data = checks.get((draft, "publication_verified"), ("", "", {}))
+                status = "проверена" if date_verified else "заявлена" if draft in item["reported"] else "требует проверки"
+                writer.writerow((
+                    identifier, item["title"], ", ".join(item["briefs"]), draft,
+                    checks.get((draft, "editorial_approved"), ("",))[0],
+                    checks.get((draft, "engineering_approved"), ("",))[0],
+                    status, date_verified, data.get("published_url", ""), evidence,
+                ))
 
 
 def export(db, root):
@@ -165,6 +221,7 @@ def export(db, root):
     for row in queue:
         summary.append("| " + " | ".join(str(value or "").replace("|", "｜").replace("\n", " ") for value in row) + " |")
     (destination / "backlog.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+    export_content(db, destination)
 
 
 def main():
